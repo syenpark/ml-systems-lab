@@ -82,7 +82,7 @@ backward() fills gradients last-layer-first:
 
   grad L8 ─▶ grad L7 ─▶ grad L6 ─▶ ... ─▶ grad L1
        │              │
-       └─ bucket (≤ ~25 MB of grads) fills up → HOOK fires right there
+       └─ bucket (~25 MB of grads) fills up → HOOK fires right there
           → all-reduce(that bucket) starts on a background stream
           → rest of backward keeps computing
 ```
@@ -95,6 +95,59 @@ backward() fills gradients last-layer-first:
 - because each bucket ships as soon as it's ready, communication overlaps the
   remaining backward — comm is mostly hidden. c3's cost model shows when it
   stops being hidden.
+
+### Bucket size: when does all-reduce start? (`bucket_cap_mb`)
+
+*Does `bucket_cap_mb` change the amount of compute, or when communication happens?*
+
+```bash
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 \
+  -m training.ddp_buckets.c1_ddp_buckets --bucket-cap-mb 1     # also try 25 (default), 100
+```
+
+<details><summary>zsh shortcut (alias, since <code>$B</code> doesn't word-split in zsh)</summary>
+
+```bash
+alias B='uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_buckets.c1_ddp_buckets'
+B --bucket-cap-mb 1
+B --bucket-cap-mb 25     # default
+B --bucket-cap-mb 100
+```
+
+</details>
+
+Model: 8 × `Linear(1024, 1024)` → ~4 MB of grads per layer, ~34 MB total (CPU, gloo, 2 ranks).
+
+What you see: cap 1 → 8 all-reduce calls (one layer each; a layer is never
+split), cap 25 → 2 calls (7 layers, then the first layer alone), cap 100 → 1
+call. Bucket 0 always holds the *last* layers. Smaller caps start the first
+all-reduce earlier (cap 1: right after backward begins). Backward time is about
+the same for all three, and the weight checksum is identical.
+
+```text
+backward order:  L8 → L7 → … → L1
+
+cap 1:    [L8][L7][L6][L5][L4][L3][L2][L1]   8 sends, first one starts early
+cap 25:   [L8 … L2      ][L1]                 2 sends
+cap 100:  [L8 … L1           ]                1 send, starts only at the end
+
+a bucket closes once its size reaches the cap (so it can overshoot the cap a bit);
+it's "ready" when every gradient assigned to it has arrived → hook → all-reduce
+```
+
+- Bucket size changes **when** communication starts and in how many pieces —
+  not the math (same checksum) and not the gradient compute time.
+- `backward()` returns only after every bucket's all-reduce is done, so what
+  changes is the exposed comm wait at the end of backward. Too big → no
+  overlap; too small → per-call overhead.
+
+<details><summary>Why CPU shows no speedup</summary>
+
+On CPU (gloo), compute and communication share the same cores, so overlap gains
+little. The real difference should show on GPU + NCCL (separate compute and comm
+streams) — still to measure there.
+
+</details>
 
 ## Part 1 — How DDP Works
 
