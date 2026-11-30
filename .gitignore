@@ -80,6 +80,7 @@ htmlcov/
 
 ### --- 7. Data & Logs --- ###
 *.log
+traces/
 db.sqlite3
 .ipynb_checkpoints/
 .DS_Store

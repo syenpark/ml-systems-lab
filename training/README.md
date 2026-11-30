@@ -20,6 +20,7 @@ training/
 ├── gpu_inference_profiling.py         torch.profiler / MPS trace (CUDA or MPS)
 ├── ddp_buckets/                       bucket / ring-allreduce / FSDP micro-examples
 ├── ddp_checkpoint/                    crash mid-run → resume → same weights
+├── ddp_profiler/                      torch.profiler trace of one DDP step (CPU)
 └── Containerfile                      image used by the torchrun examples above
 ```
 
@@ -345,6 +346,41 @@ persistent_workers=False  → (default) kill + respawn workers every epoch      
   mining, new data each epoch) — persistent workers keep their OLD copy of the Dataset.
 - Or time only steady steps (skip warmup + epoch boundaries).
 
+### Where does one DDP step's time go? (torch.profiler)
+
+*Is the slow part data, forward, backward, or the optimizer, and does
+communication overlap backward?*
+
+```bash
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 \
+  -m training.ddp_profiler.p1_profile_step
+# then drag traces/rank0.json into https://ui.perfetto.dev
+```
+
+A trace = a timeline of what ran, when, and for how long. `record_function` labels
+a block; `schedule(wait=1, warmup=1, active=3)` skips the first (slow) steps.
+
+What you see (CPU, gloo, 2 ranks; approximate): forward ≈ 2.8 ms, backward ≈ 19 ms,
+data ≈ 0.4 ms (synthetic `randn`, so nearly free), optimizer small.
+`gloo:all_reduce` runs on separate threads, 2 calls per step (6 in 3 recorded steps)
+= 2 buckets: L8 alone (~4.2 MB), then the other 7 layers (~29.4 MB).
+
+```text
+main thread  [data][forward][ backward: compute ....|...... wait ......|copy][opt]
+gloo thread                   [bucket 0: L8]
+gloo thread                                         [bucket 1: L7 … L1]
+                              └─ overlaps compute   └─ starts as compute ends
+                                                       = exposed wait
+```
+
+- backward ≈ 7× forward instead of the usual ≈ 2×: gradient compute alone is ≈ 2×;
+  the rest is mostly `backward()` waiting for bucket 1's all-reduce.
+- Overlap is real but only for the small bucket 0; bucket 1 cannot start until
+  its last gradient (L1) is ready.
+- Default ≠ `--bucket-cap-mb 25`: left unset, the first bucket's cap is 1 MB (→ 1 + 7
+  layers, small one first). Passing 25 applies to the first bucket too (→ 7 + 1, as in
+  [the bucket lab](#bucket-size-when-does-all-reduce-start-bucket_cap_mb)).
+
 ### CPU Contention Lab
 
 *Does adding more DataLoader workers always help?*
@@ -544,3 +580,9 @@ Environment
 | # | File | Run | What to look at |
 | --- | ------ | ----- | ----------------- |
 | 1 | c1_checkpoint.py | `uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_checkpoint.c1_checkpoint --ckpt /tmp/ckpt.pt --fresh [--crash-at-epoch 2]`, then `--resume [--no-opt-state]` | resumed FINAL checksum == uninterrupted run; without optimizer state it differs |
+
+[./ddp_profiler](./ddp_profiler/) for the DDP step timeline (Part 2):
+
+| # | File | Run | What to look at |
+| --- | ------ | ----- | ----------------- |
+| 1 | p1_profile_step.py | `uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_profiler.p1_profile_step` | exposed all-reduce wait at the end of backward; early bucket overlapping compute |
