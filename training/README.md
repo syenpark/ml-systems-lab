@@ -381,6 +381,37 @@ gloo thread                                         [bucket 1: L7 … L1]
   layers, small one first). Passing 25 applies to the first bucket too (→ 7 + 1, as in
   [the bucket lab](#bucket-size-when-does-all-reduce-start-bucket_cap_mb)).
 
+#### Reading the trace: data wait
+
+*A batch takes 30 ms to prepare and training takes ~25 ms. Where does the time go
+with 0 workers vs 2?*
+
+```bash
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 \
+  -m training.ddp_profiler.p1_profile_step --slow-data-ms 30 --workers 0
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 \
+  -m training.ddp_profiler.p1_profile_step --slow-data-ms 30 --workers 2
+# traces: traces/rank0_data30ms_w0.json, traces/rank0_data30ms_w2.json
+```
+
+What you see (CPU, gloo, 2 ranks): with 0 workers, `1_data` is the widest block,
+≈ 56% of the step (the main process loads every batch itself). With 2 workers,
+`1_data` almost disappears and the whole step gets ≈ 2.7× faster; forward,
+backward and optimizer barely change.
+
+```text
+worker 1: [batch 1 · 30ms][batch 3 · 30ms]...
+worker 2:      [batch 2 · 30ms][batch 4 · 30ms]...
+main:     [wait][train][train][train]...   ← the queue always has the next batch
+```
+
+- How to read a trace: long data block = data wait · long tail after backward =
+  exposed communication · comm thread overlapping backward = hidden (free).
+- Workers needed ≥ batch-prep time ÷ step time (e.g. 120 ms ÷ 25 ms → 5).
+- More workers isn't free: each is a CPU process per rank (cores, RAM for its
+  Dataset copy and prefetched batches).
+- Rule: find the widest block, fix that first, re-profile.
+
 ### CPU Contention Lab
 
 *Does adding more DataLoader workers always help?*
