@@ -21,6 +21,7 @@ training/
 ├── ddp_buckets/                       bucket / ring-allreduce / FSDP micro-examples
 ├── ddp_checkpoint/                    crash mid-run → resume → same weights
 ├── ddp_profiler/                      torch.profiler trace of one DDP step (CPU)
+├── ddp_gpu/                           1 vs 2 GPU scaling efficiency (NCCL)
 └── Containerfile                      image used by the torchrun examples above
 ```
 
@@ -146,7 +147,7 @@ it's "ready" when every gradient assigned to it has arrived → hook → all-red
 
 On CPU (gloo), compute and communication share the same cores, so overlap gains
 little. The real difference should show on GPU + NCCL (separate compute and comm
-streams) — still to measure there.
+streams) — see [Part 5](#part-5--ddp-on-gpus-scaling-efficiency).
 
 </details>
 
@@ -587,6 +588,35 @@ Precision checks:
 - Run 4's different final weights come from the lost momentum, not randomness.
 - All ranks calling `torch.save` on the same path → racing writers; save on rank 0 only.
 
+## Part 5 — DDP on GPUs: Scaling Efficiency
+
+*Do 2 GPUs give 2× the throughput of 1, and how much does NCCL comm cost?*
+
+```bash
+# on a 2-GPU Linux box (NCCL)
+uv run torchrun --standalone --nproc-per-node=1 -m training.ddp_gpu.g1_scaling
+uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling
+uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling --profile  # traces/g1_w2_rank*.json
+# macOS dry run (CPU + gloo fallback, numbers meaningless)
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_gpu.g1_scaling
+```
+
+Status: script ready, **not yet run on GPUs**. Prints one JSON line (median step
+time, samples/s); data is pre-placed on the device, so only compute + comm is timed.
+
+```text
+scaling efficiency = samples/s(2 GPUs) / (2 × samples/s(1 GPU))
+                      same per-GPU batch on both → ideal = 1.0
+
+1 GPU:  [fwd][bwd ........][opt]
+2 GPUs: [fwd][bwd ........][wait?][opt]     ← exposed all-reduce = the gap below 1.0
+                 └ NCCL stream ─┘           (overlaps on its own stream, unlike gloo on CPU)
+```
+
+- Expect efficiency close to 1.0 when backward is long enough to hide the
+  all-reduce; the `--profile` trace shows whether the NCCL kernel overlaps backward.
+- Knobs to try: `--bucket-cap-mb`, `--hidden` (grad size), `--batch` (compute per step).
+
 ## Appendix
 
 ```text
@@ -616,4 +646,10 @@ Environment
 
 | # | File | Run | What to look at |
 | --- | ------ | ----- | ----------------- |
-| 1 | p1_profile_step.py | `uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_profiler.p1_profile_step` | exposed all-reduce wait at the end of backward; early bucket overlapping compute |
+| 1 | p1_profile_step.py | `uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_profiler.p1_profile_step [--slow-data-ms 30 --workers 0\|2]` | exposed all-reduce wait at the end of backward; early bucket overlapping compute; data wait vs workers |
+
+[./ddp_gpu](./ddp_gpu/) for GPU scaling (Part 5):
+
+| # | File | Run | What to look at |
+| --- | ------ | ----- | ----------------- |
+| 1 | g1_scaling.py | `uv run torchrun --standalone --nproc-per-node=1\|2 -m training.ddp_gpu.g1_scaling [--profile]` | scaling efficiency 2 GPUs vs 1; NCCL all-reduce overlapping backward |
