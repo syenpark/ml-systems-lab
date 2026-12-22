@@ -100,3 +100,8 @@ src/cpp/week03/treiber
 src/cpp/week03/treiber_hazard
 src/cpp/week03/treiber_tagged
 src/cpp/week04/vector_vs_string
+
+# claude
+.claude/settings.local.json
+.claude/agent-memory-local/
+.claude/worktrees/
