@@ -626,13 +626,17 @@ What you see — NVLink vs host-memory detour:
   The flag turns off ALL direct GPU↔GPU access (NVLink and PCIe), so data detours
   through host RAM (log says `via SHM` instead of `via P2P`).
 - `--batch 512`: ≈96%. Same road, same gradient size; longer compute hides the comm.
-- `--bucket-cap-mb 5 / 25 / 100`: only a few % apart (single runs, may be noise).
+- `--bucket-cap-mb 5 / 25 / 100`: each layer has 64 MiB of grads and is never split.
+  Caps 5 and 25 are both below one layer → same 8 buckets (trace: 8 all-reduce
+  calls per step, one layer each); cap 100 → 2 layers per bucket, 4 buckets.
+  Step time only a few % apart (single runs, may be noise).
+  So what: the cap decides *when* to send, not the maximum bucket size.
 
 Trace (`--profile`): compute and NCCL kernels run on two separate GPU streams.
 
 - NVLink: ≈70% of NCCL time overlaps compute (hidden).
 - P2P off: NCCL ≈10× longer, only ≈6% hidden.
-- The CPU side of a step is ≈3× shorter than the GPU side: the CPU only launches
+- The CPU side of a step is ≈2.5× shorter than the GPU side: the CPU only launches
   kernels, so call `torch.cuda.synchronize()` before reading the clock.
 
 ```text
