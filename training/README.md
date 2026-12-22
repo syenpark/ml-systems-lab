@@ -597,12 +597,18 @@ Precision checks:
 uv run torchrun --standalone --nproc-per-node=1 -m training.ddp_gpu.g1_scaling
 uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling
 uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling --profile  # traces/g1_w2_rank*.json
+nvidia-smi topo -m                                                     # which road EXISTS (NV12 = 12 NVLinks)
+NCCL_DEBUG=INFO uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling 2>&1 | grep via  # which road is USED
+NCCL_P2P_DISABLE=1 uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling  # force the detour
+uv run torchrun --standalone --nproc-per-node=1 -m training.ddp_gpu.g1_scaling --batch 512  # more compute per step
+uv run torchrun --standalone --nproc-per-node=2 -m training.ddp_gpu.g1_scaling --batch 512
 # macOS dry run (CPU + gloo fallback, numbers meaningless)
 uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 -m training.ddp_gpu.g1_scaling
 ```
 
-Status: script ready, **not yet run on GPUs**. Prints one JSON line (median step
-time, samples/s); data is pre-placed on the device, so only compute + comm is timed.
+Setup: rented pod, 2× A100 SXM 80GB in one server, torch 2.8, NCCL. Single runs.
+Prints one JSON line (median step time, samples/s); data is pre-placed on the
+device, so only compute + comm is timed.
 
 ```text
 scaling efficiency = samples/s(2 GPUs) / (2 × samples/s(1 GPU))
@@ -613,9 +619,66 @@ scaling efficiency = samples/s(2 GPUs) / (2 × samples/s(1 GPU))
                  └ NCCL stream ─┘           (overlaps on its own stream, unlike gloo on CPU)
 ```
 
-- Expect efficiency close to 1.0 when backward is long enough to hide the
-  all-reduce; the `--profile` trace shows whether the NCCL kernel overlaps backward.
-- Knobs to try: `--bucket-cap-mb`, `--hidden` (grad size), `--batch` (compute per step).
+What you see — NVLink vs host-memory detour:
+
+- batch 64 over NVLink: ≈78% efficiency.
+- `NCCL_P2P_DISABLE=1`: ≈16% efficiency, step ≈5× slower, 2 GPUs slower than 1.
+  The flag turns off ALL direct GPU↔GPU access (NVLink and PCIe), so data detours
+  through host RAM (log says `via SHM` instead of `via P2P`).
+- `--batch 512`: ≈96%. Same road, same gradient size; longer compute hides the comm.
+- `--bucket-cap-mb 5 / 25 / 100`: only a few % apart (single runs, may be noise).
+
+Trace (`--profile`): compute and NCCL kernels run on two separate GPU streams.
+
+- NVLink: ≈70% of NCCL time overlaps compute (hidden).
+- P2P off: NCCL ≈10× longer, only ≈6% hidden.
+- The CPU side of a step is ≈3× shorter than the GPU side: the CPU only launches
+  kernels, so call `torch.cuda.synchronize()` before reading the clock.
+
+```text
+NVLink    compute  [fwd][bwd ..............]  [opt]
+          NCCL           [ar ..........]           ← mostly under compute
+
+P2P off   compute  [fwd][bwd ..............]                                [opt]
+          NCCL           [ar ...............................................]  ← sticks out
+```
+
+- Comm cost ≈ gradient size ÷ road bandwidth; it is free only if compute can hide it.
+- "More GPUs got slower" → check `topo -m` (road exists), then the `via` log (road used).
+- One metric can mislead: measure the whole step, then profile.
+
+### DataLoader at scale on GPU
+
+*Is the GPU waiting for data, and which DataLoader knob fixes it?*
+
+```bash
+# on the 2-GPU pod
+torchrun --nproc-per-node=2 -m training.ddp_gpu.g2_dataloader --workers 0
+torchrun --nproc-per-node=2 -m training.ddp_gpu.g2_dataloader --workers 8
+torchrun --nproc-per-node=2 -m training.ddp_gpu.g2_dataloader --workers 8 --pin-memory
+torchrun --nproc-per-node=2 -m training.ddp_gpu.g2_dataloader --workers 8 --pin-memory --non-blocking --prefetch-factor 4
+# macOS dry run (CPU + gloo)
+uv run torchrun --nproc-per-node=2 --master_addr=127.0.0.1 --master_port=29500 \
+    -m training.ddp_gpu.g2_dataloader --workers 2 --batch 8 --steps 10
+```
+
+Setup: 2 GPUs, batch 64 per GPU, 3×224×224 samples, 0.5 ms simulated CPU cost per
+sample (sleep, not real decoding).
+
+- workers 0 → 2: data wait ≈80% → ≈3% of the step, throughput ≈2.3×.
+- workers 2 → 8: almost no further gain.
+- `+ --pin-memory`: ≈3× faster step. Likely cause: the slow copy from pageable host
+  memory to the GPU (likely, not profiled yet).
+- `+ --non-blocking --prefetch-factor 4`: a few % more (may be noise).
+- Total ≈7.7× throughput vs workers 0.
+
+```text
+one step:  [next(loader)][.to(device)][fwd][bwd][opt]
+           └ data_wait ┘ └ host→GPU copy: NOT in data_wait
+```
+
+- data_wait only times `next(loader)`; the `.to(device)` copy comes after it, so a
+  low data_wait does not prove the input pipeline is fine.
 
 ## Appendix
 
@@ -653,3 +716,4 @@ Environment
 | # | File | Run | What to look at |
 | --- | ------ | ----- | ----------------- |
 | 1 | g1_scaling.py | `uv run torchrun --standalone --nproc-per-node=1\|2 -m training.ddp_gpu.g1_scaling [--profile]` | scaling efficiency 2 GPUs vs 1; NCCL all-reduce overlapping backward |
+| 2 | g2_dataloader.py | `torchrun --nproc-per-node=2 -m training.ddp_gpu.g2_dataloader --workers 0\|8 [--pin-memory] [--non-blocking] [--prefetch-factor 4]` | data wait % of step vs workers; step time with pin_memory |
